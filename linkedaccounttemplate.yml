@@ -1,0 +1,85 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Forwards delete/terminate CloudTrail events from linked accounts to the Security Hub admin account event bus for auto-resolution.
+
+Parameters:
+  SecurityHubAdminAccountId:
+    Description: Account ID for the Security Hub admin account
+    Type: String
+    AllowedPattern: "^\\d{12}$"
+    ConstraintDescription: Must be a valid 12-digit AWS account ID
+
+Resources:
+  EventBridgeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Allows EventBridge to publish events to the Security Hub admin account default event bus
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - events.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      Path: /
+      Policies:
+        - PolicyName: SecurityHubAutoResolveDeletedResources-EventBridgePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - events:PutEvents
+                Resource: !Sub "arn:aws:events:${AWS::Region}:${SecurityHubAdminAccountId}:event-bus/default"
+
+  EventRule:
+    Type: AWS::Events::Rule
+    DependsOn: EventBridgeRole
+    Properties:
+      Description: Forwards delete/terminate events for EC2, IAM, and S3 to the Security Hub admin account
+      EventPattern:
+        source:
+          - aws.ec2
+          - aws.iam
+          - aws.s3
+        detail-type:
+          - "AWS API Call via CloudTrail"
+        detail:
+          eventSource:
+            - ec2.amazonaws.com
+            - iam.amazonaws.com
+            - s3.amazonaws.com
+          eventName:
+            - TerminateInstances
+            - DeleteRole
+            - DeleteBucket
+          errorCode:
+            - exists: false
+      State: ENABLED
+      Targets:
+        - Arn: !Sub "arn:aws:events:${AWS::Region}:${SecurityHubAdminAccountId}:event-bus/default"
+          Id: EventsToSecHubAdmin
+          RoleArn: !GetAtt EventBridgeRole.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 2
+            MaximumEventAgeInSeconds: 3600
+          DeadLetterConfig:
+            Arn: !GetAtt DeadLetterQueue.Arn
+
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "sechub-event-forward-dlq-${AWS::AccountId}"
+      MessageRetentionPeriod: 1209600  # 14 days
+
+Outputs:
+  EventRuleArn:
+    Description: ARN of the EventBridge forwarding rule
+    Value: !GetAtt EventRule.Arn
+  EventBridgeRoleArn:
+    Description: ARN of the EventBridge cross-account role
+    Value: !GetAtt EventBridgeRole.Arn
+  DeadLetterQueueUrl:
+    Description: URL of the dead letter queue for failed event deliveries
+    Value: !Ref DeadLetterQueue

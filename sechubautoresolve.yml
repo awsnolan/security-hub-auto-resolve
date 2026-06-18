@@ -1,0 +1,261 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Automatically resolves Security Hub findings for deleted IAM roles, terminated EC2 instances, and deleted S3 buckets.
+
+Parameters:
+  FunctionName:
+    Type: String
+    Default: security-hub-auto-resolve-deleted-resource-findings
+    Description: Name of the Lambda function
+
+Resources:
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: SecurityHub auto resolve deleted resource findings lambda role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - lambda.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      Path: /
+      Policies:
+        - PolicyName: SecurityHubAutoResolveDeletedResources-LambdaPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${FunctionName}:*"
+              - Effect: Allow
+                Action:
+                  - securityhub:GetFindings
+                  - securityhub:BatchUpdateFindings
+                Resource: !Sub "arn:aws:securityhub:${AWS::Region}:${AWS::AccountId}:hub/default"
+
+  ResolveFindingsLambda:
+    Type: AWS::Lambda::Function
+    DependsOn: LambdaExecutionRole
+    Properties:
+      Code:
+        ZipFile: |
+          import boto3
+          import logging
+          import botocore.exceptions as boto3exceptions
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+          security_hub_client = boto3.client('securityhub')
+          get_findings_paginator = security_hub_client.get_paginator('get_findings')
+
+
+          def get_resource_ids(event, event_name):
+              """Extract resource IDs from the CloudTrail event based on event type."""
+              if event_name == "DeleteRole":
+                  return [event['detail']['requestParameters']['roleName']]
+              elif event_name == "TerminateInstances":
+                  return [
+                      item['instanceId']
+                      for item in event['detail']['requestParameters']['instancesSet']['items']
+                  ]
+              elif event_name == "DeleteBucket":
+                  return [resource['ARN'] for resource in event['detail']['resources']]
+              else:
+                  logger.warning(f"Event not supported: {event_name}")
+                  raise ValueError(f"Event not supported: {event_name}")
+
+
+          def get_arn_from_map(event_name, event_region, event_account, resource_id):
+              """Build the resource ARN based on the event type."""
+              resource_arn_map = {
+                  "TerminateInstances": f"arn:aws:ec2:{event_region}:{event_account}:instance/{resource_id}",
+                  "DeleteRole": f"arn:aws:iam::{event_account}:role/{resource_id}",
+                  "DeleteBucket": resource_id.replace(' ', ''),
+              }
+              return resource_arn_map.get(event_name)
+
+
+          def get_findings(arn):
+              """Get ACTIVE findings in NEW or NOTIFIED status for the given resource ARN."""
+              try:
+                  response = get_findings_paginator.paginate(
+                      Filters={
+                          'ResourceId': [
+                              {
+                                  'Value': arn,
+                                  'Comparison': 'EQUALS'
+                              }
+                          ],
+                          'WorkflowStatus': [
+                              {
+                                  'Value': 'NEW',
+                                  'Comparison': 'EQUALS'
+                              },
+                              {
+                                  'Value': 'NOTIFIED',
+                                  'Comparison': 'EQUALS'
+                              }
+                          ],
+                          'RecordState': [
+                              {
+                                  'Value': 'ACTIVE',
+                                  'Comparison': 'EQUALS'
+                              },
+                          ]
+                      }
+                  )
+              except boto3exceptions.ClientError as error:
+                  logger.error(f"Failed to get findings for {arn}: {error}")
+                  return None
+              return response
+
+
+          def process_findings(findings_list):
+              """Batch-update findings to RESOLVED status in Security Hub."""
+              finding_ids = []
+
+              for finding in findings_list:
+                  finding_ids.append({
+                      'Id': finding['Id'],
+                      'ProductArn': finding['ProductArn']
+                  })
+
+              # Process in batches of 100 to satisfy BatchUpdateFindings API limit
+              while finding_ids:
+                  logger.info(f"Remaining findings to process: {len(finding_ids)}")
+                  batch = finding_ids[:100]
+                  del finding_ids[:100]
+
+                  try:
+                      response = security_hub_client.batch_update_findings(
+                          FindingIdentifiers=batch,
+                          Workflow={
+                              'Status': 'RESOLVED'
+                          },
+                          Note={
+                              "Text": "This resource no longer exists. Findings for this resource have been set to RESOLVED.",
+                              "UpdatedBy": "DeletedResourceFindingResolver"
+                          }
+                      )
+                      for processed in response["ProcessedFindings"]:
+                          logger.info(
+                              f"Resolved finding: {processed['Id']} (ProductArn: {processed['ProductArn']})"
+                          )
+                      for unprocessed in response["UnprocessedFindings"]:
+                          logger.error(
+                              f"Failed to process finding: {unprocessed['FindingIdentifier']['Id']} "
+                              f"(ProductArn: {unprocessed['FindingIdentifier']['ProductArn']}) "
+                              f"Error: {unprocessed['ErrorCode']} - {unprocessed['ErrorMessage']}"
+                          )
+                  except boto3exceptions.ClientError as error:
+                      logger.exception("Client error during batch update")
+                      raise ConnectionError(f"Client error invoking batch update findings: {error}")
+                  except boto3exceptions.ParamValidationError as error:
+                      logger.exception("Invalid parameters for batch update")
+                      raise ValueError(f"Invalid parameters provided: {error}")
+
+
+          def lambda_handler(event, context):
+              """Main handler - resolves Security Hub findings for deleted resources."""
+              event_name = event['detail']['eventName']
+              event_region = event['region']
+              event_account = event['account']
+
+              resource_ids = get_resource_ids(event, event_name)
+              logger.info(f"Processing {len(resource_ids)} resource(s) for event: {event_name}")
+
+              for resource_id in resource_ids:
+                  arn = get_arn_from_map(event_name, event_region, event_account, resource_id)
+                  logger.info(f"Resource ARN: {arn}")
+
+                  findings = get_findings(arn)
+                  if findings is None:
+                      logger.warning(f"Could not retrieve findings for {arn}, skipping")
+                      continue
+
+                  resource_findings = []
+                  for page in findings:
+                      resource_findings.extend(page['Findings'])
+
+                  if resource_findings:
+                      process_findings(resource_findings)
+                  else:
+                      logger.info(f"No findings for resource: {arn}")
+
+              return {"statusCode": 200}
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Description: Resolves Security Hub findings for deleted resources
+      FunctionName: !Ref FunctionName
+      Handler: index.lambda_handler
+      Runtime: python3.12
+      Architectures:
+        - arm64
+      ReservedConcurrentExecutions: 25
+      Timeout: 120
+      DeadLetterConfig:
+        TargetArn: !GetAtt DeadLetterQueue.Arn
+
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${FunctionName}-dlq"
+      MessageRetentionPeriod: 1209600  # 14 days
+
+  EventRule:
+    Type: AWS::Events::Rule
+    DependsOn: ResolveFindingsLambda
+    Properties:
+      Description: Triggers finding resolution for deleted IAM roles, terminated EC2 instances, and deleted S3 buckets
+      EventPattern:
+        source:
+          - aws.ec2
+          - aws.iam
+          - aws.s3
+        detail-type:
+          - "AWS API Call via CloudTrail"
+        detail:
+          eventSource:
+            - ec2.amazonaws.com
+            - iam.amazonaws.com
+            - s3.amazonaws.com
+          eventName:
+            - TerminateInstances
+            - DeleteRole
+            - DeleteBucket
+          errorCode:
+            - exists: false
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt ResolveFindingsLambda.Arn
+          Id: TargetFunctionV1
+          DeadLetterConfig:
+            Arn: !GetAtt DeadLetterQueue.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 2
+            MaximumEventAgeInSeconds: 3600
+
+  PermissionForEventsToInvokeLambda:
+    Type: AWS::Lambda::Permission
+    DependsOn: ResolveFindingsLambda
+    Properties:
+      FunctionName: !Ref ResolveFindingsLambda
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt EventRule.Arn
+
+Outputs:
+  LambdaFunctionArn:
+    Description: ARN of the Security Hub auto-resolve Lambda function
+    Value: !GetAtt ResolveFindingsLambda.Arn
+  EventRuleArn:
+    Description: ARN of the EventBridge rule
+    Value: !GetAtt EventRule.Arn
+  DeadLetterQueueUrl:
+    Description: URL of the dead letter queue
+    Value: !Ref DeadLetterQueue
